@@ -10,6 +10,14 @@
 # "+ Add resource") or via a Databricks Asset Bundle. The `valueFrom:` entries
 # below reference those resources by key; create each resource with the matching
 # key. See README.md ("Resources") for the full list and required permissions.
+#
+# AUTH: This App authenticates to Databricks as its OWN built-in service
+# principal via the SDK's default auth (the platform injects the SP's OAuth
+# credentials). Grant THAT app SP all the resources below. The agent does NOT
+# require a separate secret-scope service principal. (If you do want a dedicated
+# SP, surface its OAuth creds as ATBAT_OAUTH_CLIENT_ID / ATBAT_OAUTH_CLIENT_SECRET
+# env vars from a Secret resource and the agent will use them instead — see
+# README "Authentication".)
 
 command:
   - "uvicorn"
@@ -69,15 +77,12 @@ env:
   - name: PITCHER_VECTOR_INDEX
     valueFrom: pitcher-vector-search-index  # TODO: add resource with this key
 
-  # Secret scope holding the agent's OAuth M2M client id/secret (the agent uses
-  # these to mint Lakebase credentials and to call UC functions via MCP). The
-  # scope name comes from the config blob (prompt_registry_auth.secret_scope_name,
-  # default "atbat-assistant-secrets").
-  # Resource type: Secret. Permission: Can read.
-  - name: ATBAT_OAUTH_CLIENT_ID
-    valueFrom: oauth-client-id-secret  # TODO: add secret resource with this key
-  - name: ATBAT_OAUTH_CLIENT_SECRET
-    valueFrom: oauth-client-secret-secret  # TODO: add secret resource with this key
+  # NOTE: No OAuth client-id/secret resources are declared here. The agent
+  # authenticates as the App's built-in service principal (default SDK auth) to
+  # mint Lakebase credentials and call UC functions via MCP. Grant that app SP
+  # the resources above + the UC EXECUTE/SELECT grants below. Only if you choose
+  # a dedicated SP should you add a Secret resource exposing
+  # ATBAT_OAUTH_CLIENT_ID / ATBAT_OAUTH_CLIENT_SECRET (see README).
 
   # The ~12 UC functions the agent calls (via MCP) are NOT individually mappable
   # to app.yaml env vars. Grant the App's service principal EXECUTE on the

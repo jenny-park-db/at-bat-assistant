@@ -5,6 +5,7 @@
 # --- Web / API layer ---
 fastapi
 uvicorn[standard]
+pydantic>=2          # imported directly by main.py and agent.py
 
 # --- Agent runtime (mirrors notebook 08 deps) ---
 mlflow>=3.9
@@ -13,6 +14,7 @@ databricks-langchain
 databricks-openai
 databricks-agents
 databricks-mcp
+langchain-core       # imported directly by agent.py (messages, tools, runnables)
 langgraph
 langgraph-checkpoint-postgres
 psycopg[binary,pool]

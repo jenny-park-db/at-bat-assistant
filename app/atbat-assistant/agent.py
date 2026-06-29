@@ -106,22 +106,35 @@ DATABRICKS_HOST = CONFIG["prompt_registry_auth"]["databricks_host"]
 if DATABRICKS_HOST and not os.getenv("DATABRICKS_HOST"):
     os.environ["DATABRICKS_HOST"] = DATABRICKS_HOST.rstrip("/")
 
-# Load OAuth credentials from secrets into LOCAL variables (not env vars).
-# The notebook runtime already sets DATABRICKS_TOKEN in the environment;
-# putting OAuth creds there too causes a dual-auth conflict in the SDK.
-_SP_CLIENT_ID = None
-_SP_CLIENT_SECRET = None
-if dbutils:
+# Resolve OAuth M2M credentials for an OPTIONAL dedicated service principal.
+#
+# Auth resolution order (single, documented path):
+#   1. Databricks App process: read an *optional* dedicated SP from the env vars
+#      ATBAT_OAUTH_CLIENT_ID / ATBAT_OAUTH_CLIENT_SECRET (surfaced by app.yaml
+#      `valueFrom` secret resources). `dbutils` does NOT exist in an App process,
+#      so the env path is the one that works there.
+#   2. Notebook runtime: fall back to reading the SP from the secret scope via
+#      dbutils (the original notebook behavior).
+#   3. Default (recommended for Databricks Apps): if neither is set, use the
+#      App's built-in service-principal identity via the SDK's default auth
+#      (`WorkspaceClient()` auto-detects the injected DATABRICKS_CLIENT_ID/SECRET).
+#      Grant THAT app SP the backing resources (see app.yaml / README).
+_SP_CLIENT_ID = os.getenv("ATBAT_OAUTH_CLIENT_ID")
+_SP_CLIENT_SECRET = os.getenv("ATBAT_OAUTH_CLIENT_SECRET")
+if (not _SP_CLIENT_ID or not _SP_CLIENT_SECRET) and dbutils:
     try:
         _SP_CLIENT_ID = dbutils.secrets.get(scope=SECRET_SCOPE_NAME, key=CLIENT_ID_KEY).strip()
         _SP_CLIENT_SECRET = dbutils.secrets.get(scope=SECRET_SCOPE_NAME, key=CLIENT_SECRET_KEY).strip()
-    except:
-        pass
+    except Exception:
+        _SP_CLIENT_ID = _SP_CLIENT_ID or None
+        _SP_CLIENT_SECRET = _SP_CLIENT_SECRET or None
 
-# Create WorkspaceClient: use OAuth M2M if available, otherwise auto-detect from env.
-# Explicit auth_type prevents the SDK from discovering DATABRICKS_TOKEN in the
-# environment and raising a dual-auth conflict.
+# Create WorkspaceClient: use an explicit OAuth M2M SP only if one was provided;
+# otherwise rely on default SDK auth (the App's built-in service principal).
+# Explicit auth_type prevents the SDK from discovering a stray DATABRICKS_TOKEN
+# in the environment and raising a dual-auth conflict.
 if _SP_CLIENT_ID and _SP_CLIENT_SECRET:
+    logger.info("Using explicit OAuth M2M service principal for Databricks auth")
     WORKSPACE_CLIENT = WorkspaceClient(config=Config(
         host=os.environ.get("DATABRICKS_HOST"),
         client_id=_SP_CLIENT_ID,
@@ -129,6 +142,7 @@ if _SP_CLIENT_ID and _SP_CLIENT_SECRET:
         auth_type="oauth-m2m",
     ))
 else:
+    logger.info("Using default SDK auth (Databricks App built-in service principal)")
     WORKSPACE_CLIENT = WorkspaceClient()
 
 # Ensure DATABRICKS_HOST is set
@@ -148,19 +162,40 @@ if MLFLOW_EXPERIMENT_ID:
     except Exception as e:
         logger.warning(f"Could not set MLflow experiment: {e}")
 
-# Load system prompt
+# Load system prompt.
+#
+# The registered production prompt is core to the agent's behavior (analysis
+# format, tool-use rules, skill routing). Running without it is a material
+# behavior change, so we FAIL FAST if it cannot load. The original notebook
+# tolerated a None fallback; to preserve that escape hatch set
+# ALLOW_MISSING_SYSTEM_PROMPT=true, in which case we proceed with NO system
+# prompt but log loudly.
+PROMPT_URI_AGENT = f"prompts:/{PROMPT_NAME}@production"
+_ALLOW_MISSING_PROMPT = os.getenv("ALLOW_MISSING_SYSTEM_PROMPT", "false").lower() == "true"
 try:
-    PROMPT_URI_AGENT = f"prompts:/{PROMPT_NAME}@production"
     SYSTEM_PROMPT = mlflow.genai.load_prompt(PROMPT_URI_AGENT)
-except:
-    SYSTEM_PROMPT = None
-    logger.warning("Could not load system prompt from registry, using None")
+except Exception as e:
+    if _ALLOW_MISSING_PROMPT:
+        SYSTEM_PROMPT = None
+        logger.error(
+            "WARNING: could not load registered system prompt '%s' and "
+            "ALLOW_MISSING_SYSTEM_PROMPT=true; agent will run with NO system "
+            "prompt, which materially degrades its behavior.",
+            PROMPT_URI_AGENT,
+        )
+    else:
+        raise RuntimeError(
+            f"Failed to load the registered production system prompt "
+            f"'{PROMPT_URI_AGENT}'. The agent will not behave correctly without "
+            f"it. Verify the prompt is registered and the service principal can "
+            f"read it, or set ALLOW_MISSING_SYSTEM_PROMPT=true to run without it."
+        ) from e
 
 # Lakebase Configuration (moved before skills -- skills are loaded from Lakebase)
 DISABLE_LAKEBASE = os.getenv("DISABLE_LAKEBASE", "false").lower() == "true"
 
 if DISABLE_LAKEBASE:
-    print("[CONFIG] Lakebase DISABLED via DISABLE_LAKEBASE env var")
+    logger.info("Lakebase DISABLED via DISABLE_LAKEBASE env var")
     LAKEBASE_CONFIG = {"instance_name": "", "conn_host": ""}
 else:
     LAKEBASE_CONFIG = {
@@ -169,8 +204,9 @@ else:
         "conn_db_name": "databricks_postgres",
         "conn_ssl_mode": "require",
     }
-    print(f"[CONFIG] Lakebase instance: {LAKEBASE_CONFIG['instance_name']}")
-    print(f"[CONFIG] Lakebase host: {LAKEBASE_CONFIG['conn_host'] or '(not configured)'}")
+    # Avoid logging the Lakebase host/instance at info level (potentially sensitive).
+    logger.info("Lakebase configured: %s", bool(LAKEBASE_CONFIG["conn_host"]))
+    logger.debug("Lakebase instance: %s", LAKEBASE_CONFIG["instance_name"])
 
 ########################################
 # LAKEBASE SKILL QUERIES

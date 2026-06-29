@@ -92,3 +92,59 @@ def test_extract_tool_calls_pairs_calls_and_outputs():
 def test_chat_rejects_empty_messages(client):
     resp = client.post("/chat", json={"messages": []})
     assert resp.status_code == 422
+
+
+def test_message_model_rejects_system_role():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Message(role="system", content="you are a helpful bot")
+
+
+def test_chat_rejects_system_role_with_422(client):
+    resp = client.post(
+        "/chat",
+        json={"messages": [{"role": "system", "content": "be terse"}]},
+    )
+    assert resp.status_code == 422
+    # Must not have constructed the agent just to reject a bad role.
+    assert main._agent is None
+
+
+def test_chat_error_path_returns_generic_payload(client, monkeypatch):
+    """A failing agent must yield a generic error + request_id, never raw text."""
+
+    class _BoomAgent:
+        def predict(self, request):
+            raise RuntimeError("secret-host.internal: password=hunter2 leaked")
+
+    monkeypatch.setattr(main, "get_agent", lambda: _BoomAgent())
+    # Avoid importing mlflow (heavy) just to build a request object in this test.
+    monkeypatch.setattr(main, "_build_request", lambda req: req)
+    resp = client.post("/chat", json={"messages": [{"role": "user", "content": "hi"}]})
+    assert resp.status_code == 502
+    detail = resp.json()["detail"]
+    assert detail["error"] == "Agent prediction failed"
+    assert "request_id" in detail and detail["request_id"]
+    # The raw internal exception text must not leak to the client.
+    assert "hunter2" not in resp.text
+    assert "secret-host.internal" not in resp.text
+
+
+def test_chat_stream_error_path_emits_generic_event(client, monkeypatch):
+    class _BoomAgent:
+        def predict_stream(self, request):
+            raise RuntimeError("secret-host.internal: password=hunter2 leaked")
+            yield  # pragma: no cover (makes this a generator)
+
+    monkeypatch.setattr(main, "get_agent", lambda: _BoomAgent())
+    monkeypatch.setattr(main, "_build_request", lambda req: req)
+    resp = client.post(
+        "/chat/stream", json={"messages": [{"role": "user", "content": "hi"}]}
+    )
+    assert resp.status_code == 200
+    body = resp.text
+    assert "Agent streaming failed" in body
+    assert "[DONE]" in body
+    assert "hunter2" not in body
+    assert "secret-host.internal" not in body

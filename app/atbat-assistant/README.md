@@ -43,8 +43,12 @@ Apps OAuth Bearer token.
 }
 ```
 
-- `messages`: conversation messages, oldest first. `role` is one of `user`,
-  `assistant`, `system`.
+- `messages`: conversation messages, oldest first. `role` must be `user` or
+  `assistant`. **`system` (and any other role) is rejected with HTTP 422** —
+  the agent runs its own registered production system prompt, so a
+  caller-supplied system message would silently override or conflict with it.
+  This is an explicit reject (no silent data loss); if you need to influence the
+  agent's behavior, put your instruction in a `user` message.
 - `thread_id` *(optional)*: passed straight through to the agent's **Lakebase
   checkpointing**, so multi-turn memory persists across calls. Omit it on the
   first turn; the response returns the generated `thread_id`, which you should
@@ -79,11 +83,26 @@ message. The stream ends with a `data: [DONE]` sentinel.
 
 ## Authentication — Databricks Apps OAuth (M2M)
 
-Authentication and authorization are enforced by the **Databricks Apps
-platform** *before* requests reach this code. There is **no custom API-key
-layer**. The external AWS caller authenticates as a machine-to-machine (M2M)
-**service principal** using the OAuth **client-credentials** flow, then sends the
-resulting token as `Authorization: Bearer <token>`.
+There are two distinct identities involved — keep them separate:
+
+1. **Inbound (caller → App):** the external AWS caller authenticates as a
+   machine-to-machine (M2M) **service principal** using the OAuth
+   **client-credentials** flow and sends the resulting token as
+   `Authorization: Bearer <token>`. Authentication/authorization is enforced by
+   the **Databricks Apps platform** *before* requests reach this code — there is
+   **no custom API-key layer**, and this applies to **every** route including
+   `/health` (there is no route-specific auth in the app).
+2. **Outbound (App → Databricks resources):** the App authenticates to the LLM
+   endpoint, UC functions (MCP), vector search, Genie, and Lakebase as its
+   **own built-in service principal** via the SDK's default auth (the platform
+   injects that SP's OAuth credentials). Grant *that* app SP all the resources
+   listed under "Resources" — it is the working, single auth path. The agent
+   does **not** require a separate secret-scope SP. If you prefer a dedicated SP,
+   expose its credentials as `ATBAT_OAUTH_CLIENT_ID` / `ATBAT_OAUTH_CLIENT_SECRET`
+   env vars (from a Secret resource) and the agent will use them instead; then
+   that SP needs all the resource grants.
+
+The rest of this section covers the inbound flow.
 
 ### One-time setup (workspace admin)
 
@@ -140,7 +159,8 @@ resulting token as `Authorization: Bearer <token>`.
    ```
 
    ```bash
-   # /health — no auth payload needed beyond the platform token
+   # /health — still behind the same platform auth (send the Bearer token).
+   # The route itself does no extra auth and never constructs the agent.
    curl -s "${APP_URL}/health" --header "Authorization: Bearer ${ACCESS_TOKEN}"
    ```
 
@@ -171,10 +191,11 @@ Useful env toggles (already wired in `agent.py`):
 
 ## Resources (attach to the App)
 
-Because the agent runs in-process, the **App's service principal** needs scoped
-credentials to every resource the agent uses. Attach these in the Databricks
-Apps UI (**Configure → + Add resource**) or via a Databricks Asset Bundle, using
-the keys referenced by `valueFrom:` in [`app.yaml`](app.yaml):
+Because the agent runs in-process, the **App's built-in service principal** needs
+scoped credentials to every resource the agent uses (this same SP is the
+outbound identity described under "Authentication"). Attach these in the
+Databricks Apps UI (**Configure → + Add resource**) or via a Databricks Asset
+Bundle, using the keys referenced by `valueFrom:` in [`app.yaml`](app.yaml):
 
 | Resource | Type | Permission | `app.yaml` key | Real name source |
 |----------|------|------------|----------------|------------------|
@@ -184,8 +205,12 @@ the keys referenced by `valueFrom:` in [`app.yaml`](app.yaml):
 | Lakebase database | Lakebase database | Can connect and create | `database` | `lakebase.instance_name` |
 | Batter vector index | Vector search index | Can select | `batter-vector-search-index` | `vector_search.batter_index_name` |
 | Pitcher vector index | Vector search index | Can select | `pitcher-vector-search-index` | `vector_search.pitcher_index_name` |
-| OAuth client id (secret) | Secret | Can read | `oauth-client-id-secret` | scope `atbat-assistant-secrets` |
-| OAuth client secret (secret) | Secret | Can read | `oauth-client-secret-secret` | scope `atbat-assistant-secrets` |
+
+> No OAuth client-id/secret Secret resources are required: the App uses its own
+> built-in service principal for outbound auth. Only add an
+> `ATBAT_OAUTH_CLIENT_ID` / `ATBAT_OAUTH_CLIENT_SECRET` Secret resource if you
+> deliberately want the agent to run as a *separate* dedicated SP (which then
+> needs every grant in this table).
 
 > The resource **names** (which endpoint, which warehouse, which index) come from
 > the config blob; these resource grants give the service principal the

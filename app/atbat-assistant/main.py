@@ -28,12 +28,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import uuid
 from threading import Lock
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger("atbat_assistant.api")
 
@@ -50,11 +51,32 @@ app = FastAPI(
 # ---------------------------------------------------------------------------
 # Request / response models (simple custom contract)
 # ---------------------------------------------------------------------------
-class Message(BaseModel):
-    """A single chat message in the conversation."""
+ALLOWED_ROLES = ("user", "assistant")
 
-    role: str = Field(..., description="One of: user, assistant, system.")
+
+class Message(BaseModel):
+    """A single chat message in the conversation.
+
+    Only ``user`` and ``assistant`` roles are accepted. Caller-supplied
+    ``system`` messages are explicitly REJECTED (HTTP 422): the agent runs its
+    own registered production system prompt, and accepting an external system
+    message would silently override or conflict with it. This avoids both silent
+    data loss and silent behavior changes.
+    """
+
+    role: str = Field(..., description="One of: user, assistant.")
     content: str = Field(..., description="The message text.")
+
+    @field_validator("role")
+    @classmethod
+    def _validate_role(cls, value: str) -> str:
+        if value not in ALLOWED_ROLES:
+            raise ValueError(
+                f"Unsupported role '{value}'. Allowed roles: {', '.join(ALLOWED_ROLES)}. "
+                f"The agent uses its own registered system prompt, so caller "
+                f"'system' messages are not accepted."
+            )
+        return value
 
 
 class ChatRequest(BaseModel):
@@ -234,13 +256,19 @@ def chat(request: ChatRequest) -> ChatResponse:
     if not request.messages:
         raise HTTPException(status_code=422, detail="messages must not be empty")
 
+    request_id = uuid.uuid4().hex
     agent = get_agent()
     agent_request = _build_request(request)
     try:
         response = agent.predict(agent_request)
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Agent prediction failed")
-        raise HTTPException(status_code=500, detail=f"Agent error: {exc}") from exc
+        # Log full details server-side; return a generic payload to the client
+        # so internal hosts / resource names / SDK diagnostics are not leaked.
+        logger.exception("Agent prediction failed (request_id=%s)", request_id)
+        raise HTTPException(
+            status_code=502,
+            detail={"error": "Agent prediction failed", "request_id": request_id},
+        ) from exc
 
     output_items = list(getattr(response, "output", []) or [])
     return ChatResponse(
@@ -265,6 +293,7 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
     if not request.messages:
         raise HTTPException(status_code=422, detail="messages must not be empty")
 
+    request_id = uuid.uuid4().hex
     agent = get_agent()
     agent_request = _build_request(request)
 
@@ -273,9 +302,11 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
             for event in agent.predict_stream(agent_request):
                 payload = _as_dict(event)
                 yield f"data: {json.dumps(payload, default=str)}\n\n"
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Agent streaming failed")
-            err = {"type": "error", "error": str(exc)}
+        except Exception:  # noqa: BLE001
+            # Log full details server-side; emit a GENERIC error event (no raw
+            # exception text) so internals are not leaked over the stream.
+            logger.exception("Agent streaming failed (request_id=%s)", request_id)
+            err = {"type": "error", "error": "Agent streaming failed", "request_id": request_id}
             yield f"data: {json.dumps(err)}\n\n"
         finally:
             yield "data: [DONE]\n\n"
