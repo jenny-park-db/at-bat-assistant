@@ -1,0 +1,66 @@
+{
+  "_comment": "TEMPLATE ONLY. Copy to atbat_assistant.json (or paste into the ATBAT_ASSISTANT_CONFIG_JSON env var in app.yaml) and replace every <...> placeholder. The real file is produced by notebooks/00_setup.ipynb. The agent (agent.py) reads the keys referenced below.",
+  "workspace": {
+    "catalog": "users",
+    "schema": "at_bat_assistant"
+  },
+  "mlflow": {
+    "experiment_id": "<mlflow-experiment-id>"
+  },
+  "prompt_registry": {
+    "prompt_name": "users.at_bat_assistant.atbat_assistant_prompt"
+  },
+  "llm": {
+    "endpoint_name": "databricks-claude-sonnet-4-5"
+  },
+  "genie": {
+    "space_id": "<genie-space-id>",
+    "name": "atbat_assistant_genie",
+    "warehouse_id": "<sql-warehouse-id>",
+    "tables": [
+      "batter_vectors_median",
+      "batter_vectors_mean",
+      "dim_batter_team_year",
+      "dim_batters",
+      "dim_pitchers",
+      "dim_pitcher_arsenal",
+      "dim_pitcher_team_year",
+      "dim_players",
+      "pitcher_vectors_median",
+      "pitcher_vectors_mean",
+      "statcast_pitches"
+    ]
+  },
+  "lakebase": {
+    "instance_name": "<lakebase-instance-name>",
+    "conn_host": "<instance-xxxx.database.cloud.databricks.com>"
+  },
+  "tools": {
+    "uc_tool_names": [
+      "users.at_bat_assistant.get_batter_pitcher_matchup",
+      "users.at_bat_assistant.get_pitcher_tendency_by_count",
+      "users.at_bat_assistant.get_pitcher_tendency_with_runners",
+      "users.at_bat_assistant.pitcher_embedding_query",
+      "users.at_bat_assistant.pitcher_embedding_lookup",
+      "users.at_bat_assistant.pitcher_arsenal_lookup",
+      "users.at_bat_assistant.batter_embedding_query",
+      "users.at_bat_assistant.batter_embedding_lookup",
+      "users.at_bat_assistant.lookup_player_by_name",
+      "users.at_bat_assistant.batter_embeddings_for_ids",
+      "users.at_bat_assistant.recommend_batter_matchups_by_team",
+      "users.at_bat_assistant.get_team_batters"
+    ]
+  },
+  "vector_search": {
+    "endpoint_name": "<vector-search-endpoint-name>",
+    "batter_index_name": "users.at_bat_assistant.batter_vectors_mean_index",
+    "pitcher_index_name": "users.at_bat_assistant.pitcher_vectors_mean_index"
+  },
+  "prompt_registry_auth": {
+    "use_oauth": true,
+    "secret_scope_name": "atbat-assistant-secrets",
+    "oauth_client_id_key": "oauth-client-id",
+    "oauth_client_secret_key": "oauth-client-secret",
+    "databricks_host": "https://<your-workspace-host>"
+  }
+}

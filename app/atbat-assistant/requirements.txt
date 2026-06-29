@@ -1,4 +1,19 @@
-streamlit
+# API-only Databricks App that runs the At-Bat Assistant LangGraph agent in-process.
+# The web layer is FastAPI + uvicorn; the rest are the agent runtime dependencies,
+# mirroring the pip install used by notebook 08_create_agent_with_skills.ipynb.
+
+# --- Web / API layer ---
+fastapi
+uvicorn[standard]
+
+# --- Agent runtime (mirrors notebook 08 deps) ---
+mlflow>=3.9
 databricks-sdk
-mlflow
-requests
+databricks-langchain
+databricks-openai
+databricks-agents
+databricks-mcp
+langgraph
+langgraph-checkpoint-postgres
+psycopg[binary,pool]
+backoff
