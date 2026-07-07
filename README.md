@@ -20,6 +20,72 @@ This example shows the agent operating on a real user query. It loads a skill ge
 
 [Watch the source recording](assets/atbatassistant_demo.mov)
 
+## Deployment Architectures
+
+There are two ways to run this agent, and **both are supported in this repo**:
+
+### 1. Databricks App via MLflow AgentServer (recommended) — `/invocations` endpoint
+
+The app at [`app/atbat-assistant/`](app/atbat-assistant/) hosts the agent on Databricks Apps using [`mlflow.genai.agent_server.AgentServer`](https://mlflow.org/docs/latest/genai/serving/agent-server/) — the [Databricks-recommended pattern](https://docs.databricks.com/aws/en/generative-ai/agent-framework/author-agent) as of March 2026. AgentServer is an async FastAPI server that auto-exposes `POST /invocations` matching the OpenAI Responses API shape. The app is API-only (`enable_chat_proxy=False`); callers consume `/invocations` directly.
+
+```
+Caller (SDK / curl) ──► POST /invocations ──► AgentServer (FastAPI)
+                                              └─ @stream() / @invoke() handlers
+                                                  └─ LangGraph state machine
+                                                      ├─ UC functions (MCP)
+                                                      ├─ Lakebase (memory + skills)
+                                                      └─ Genie Space (fallback)
+```
+
+The structure mirrors the official template at [`databricks/app-templates/agent-langgraph`](https://github.com/databricks/app-templates/tree/main/agent-langgraph).
+
+Callers query the agent with the standard Databricks SDK — same code that works against a Model Serving endpoint, just with `model="apps/<app-name>"`:
+
+```python
+from databricks.sdk import WorkspaceClient
+from databricks_openai import DatabricksOpenAI
+
+w = WorkspaceClient()
+client = DatabricksOpenAI(workspace_client=w)
+
+response = client.responses.create(
+    model="apps/atbat-assistant",
+    input=[{"role": "user", "content": "How might Aaron Nola pitch to Mookie Betts?"}],
+    stream=True,
+)
+for chunk in response:
+    print(chunk)
+```
+
+Deploy via the Databricks Asset Bundle at the repo root:
+
+```bash
+databricks bundle validate -t dev
+databricks bundle deploy -t dev \
+  --var "lakebase_instance_name=<your-lakebase>" \
+  --var "genie_space_id=<your-space-id>" \
+  --var "warehouse_id=<your-warehouse>" \
+  --var "experiment_id=<your-experiment-id>" \
+  --var "atbat_assistant_config_json=$(cat config/atbat_assistant.json)"
+databricks bundle run atbat_assistant -t dev
+```
+
+The bundle (`databricks.yml`) deploys **only the app**. No Model Serving endpoint is created. The agent's required resources (MLflow experiment, LLM endpoint, Lakebase, Genie Space, SQL warehouse) are attached as bundle-managed grants on the app's service principal.
+
+See [`app/atbat-assistant/README.md`](app/atbat-assistant/README.md) for the app's structure, local dev loop, full API reference, and curl examples.
+
+### 2. Model Serving endpoint (legacy, still supported) — Notebook deploy
+
+The notebooks at `notebooks/03_create_agent_definition.ipynb` and `notebooks/08_create_agent_with_skills.ipynb` still log the same `agent.py` as an MLflow `ResponsesAgent` and deploy it via `databricks.agents.deploy()`. Use this path when you need the agent served at a stable Model Serving endpoint URL (for shared inference traffic, AI Gateway policies on the inbound HTTP surface, traffic splitting, etc.).
+
+The two paths share **a single source of truth for the agent code** — [`app/atbat-assistant/agent_server/agent.py`](app/atbat-assistant/agent_server/agent.py). The same module exposes both:
+- The `CombinedLangGraphAgent` class (used by the notebooks' `mlflow.pyfunc.log_model`)
+- Module-level `@invoke()` / `@stream()` async handlers (registered by `AgentServer` in the App)
+
+### Which should I use?
+
+Per the internal Field Engineering guide ([Deploying AI Agents: Databricks Apps vs Model Serving Endpoints](https://databricks.atlassian.net/wiki/spaces/SSA/pages/6206128131)): **Use Apps for agents, use Model Serving for models.** Apps gives faster deploys (~1 min vs 15+), full UC OBO surface, flexible routing, and (for typical low-QPS agent workloads) ~8× lower cost. Model Serving wins for shared high-QPS inference with AI Gateway on the inbound HTTP surface — which is exactly what the underlying Foundation Model endpoint the app calls is doing.
+
 ## Agent Architecture
 
 The agent is an MLflow ResponsesAgent backed by a LangGraph state machine.
@@ -86,12 +152,16 @@ notebooks/                              # Core pipeline notebooks (run in order)
   08_create_agent_with_skills.ipynb
   09-Evaluation.ipynb
 
-app/                                    # Streamlit chat app (deployed as Databricks App)
+app/                                    # Databricks App hosting the agent via MLflow AgentServer
   atbat-assistant/
-    app.py
-    app.yaml
-    requirements.txt
-    run.sh
+    app.yaml                            # Apps runtime config (command + env)
+    pyproject.toml                      # uv-native Python deps + start-server entry
+    agent_server/
+      agent.py                          # LangGraph internals + @invoke()/@stream() handlers
+      start_server.py                   # AgentServer wiring (enable_chat_proxy=False)
+      utils.py                          # session_id extraction, OBO helper
+
+databricks.yml                          # Databricks Asset Bundle — deploys ONLY the app (no serving endpoint)
 
 example_skills/                         # The 7 generated skills
   situational-pitching-analysis/        # Runner-on-base scenarios
@@ -120,5 +190,7 @@ assets/                                 # Images
 | Prompt optimization | [GEPA](https://mlflow.org/docs/latest/llms/prompt-optimization/index.html) |
 | Skill generation | [GEPA optimize_anything](https://mlflow.org/docs/latest/llms/prompt-optimization/index.html) |
 | Tracking | [MLflow](https://mlflow.org/) |
-| Chat UI | [Streamlit](https://streamlit.io/) (Databricks App) |
+| Agent server | [`mlflow.genai.agent_server.AgentServer`](https://mlflow.org/docs/latest/genai/serving/agent-server/) — async FastAPI, auto `/invocations` endpoint, OpenAI Responses API shape |
+| Hosting | [Databricks Apps](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/) (recommended path per the [Author an agent](https://docs.databricks.com/aws/en/generative-ai/agent-framework/author-agent) docs) |
+| Deployment config | Databricks Asset Bundle (`databricks.yml`) — app-only, no serving endpoint |
 | Data source | [MLB Statcast](https://baseballsavant.mlb.com/statcast_search) via pybaseball |

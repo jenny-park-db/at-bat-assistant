@@ -1,10 +1,29 @@
-command: [
-  "streamlit",
-  "run",
-  "app.py"
-]
+# Databricks Apps runtime config.
+#
+# When deploying via DAB (`databricks bundle deploy`), the `config:` block
+# in `databricks.yml` takes precedence over this file. Keep both in sync.
+
+command: ["uv", "run", "start-server"]
+
 env:
-  - name: SERVING_ENDPOINT_NAME
-    value: <your-serving-endpoint-name>
-  - name: MLFLOW_EXPERIMENT_NAME
-    value: <your-mlflow-experiment-path>
+  # MLflow tracing destination — required for traces to land in the
+  # experiment attached as a resource.
+  - name: MLFLOW_TRACKING_URI
+    value: "databricks"
+  - name: MLFLOW_REGISTRY_URI
+    value: "databricks-uc"
+
+  # The agent's runtime config (catalog/schema, UC tools, Genie space,
+  # Lakebase host/instance, prompt registry name, MLflow experiment ID).
+  # Set via DAB at deploy time — see databricks.yml.
+  - name: ATBAT_ASSISTANT_CONFIG_JSON
+    value: "<set-at-deploy-time>"
+
+  # Set to "true" to skip Lakebase wiring (useful for smoke tests).
+  - name: DISABLE_LAKEBASE
+    value: "false"
+
+  # MLflow experiment for tracing — auto-injected when the bundle attaches
+  # an experiment resource named "experiment".
+  - name: MLFLOW_EXPERIMENT_ID
+    valueFrom: "experiment"

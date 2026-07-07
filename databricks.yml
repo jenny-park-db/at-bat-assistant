@@ -1,0 +1,100 @@
+# Databricks Asset Bundle for the At-Bat Assistant agent.
+#
+# Deploys the agent as a Databricks App running MLflow `AgentServer` —
+# the Databricks-recommended pattern for hosting agents on Apps
+# (see docs.databricks.com/aws/en/generative-ai/agent-framework/author-agent).
+#
+# This bundle does NOT deploy a Model Serving endpoint. The notebooks under
+# `notebooks/` retain the legacy `agents.deploy()` path for callers that
+# still need a serving-endpoint URL; the two paths are independent.
+
+bundle:
+  name: atbat-assistant
+
+variables:
+  app_name:
+    description: "Name of the Databricks App resource."
+    default: "atbat-assistant"
+  experiment_id:
+    description: "MLflow experiment ID where agent traces land."
+    default: ""
+  lakebase_instance_name:
+    description: "Lakebase instance providing conversation memory + skills table."
+  llm_endpoint_name:
+    description: "Foundation Model serving endpoint the agent calls."
+    default: "databricks-claude-sonnet-4-5"
+  genie_space_id:
+    description: "Genie Space ID for the SQL-fallback path."
+  warehouse_id:
+    description: "SQL Warehouse ID backing the Genie Space."
+  atbat_assistant_config_json:
+    description: "JSON blob of the agent config (see config/atbat_assistant.json)."
+    default: ""
+
+resources:
+  apps:
+    atbat_assistant:
+      name: ${var.app_name}
+      description: |
+        Baseball hitting intelligence — LangGraph agent (UC-first + Genie
+        fallback + Lakebase memory + runtime skill loading) hosted via MLflow
+        AgentServer on Databricks Apps.
+      source_code_path: ./app/atbat-assistant
+
+      config:
+        command: ["uv", "run", "start-server"]
+        env:
+          - name: MLFLOW_TRACKING_URI
+            value: "databricks"
+          - name: MLFLOW_REGISTRY_URI
+            value: "databricks-uc"
+          - name: ATBAT_ASSISTANT_CONFIG_JSON
+            value: ${var.atbat_assistant_config_json}
+          - name: DISABLE_LAKEBASE
+            value: "false"
+          - name: MLFLOW_EXPERIMENT_ID
+            value_from: "experiment"
+
+      # Resources the app's service principal needs access to. Bundle deploy
+      # attaches them and grants the listed permissions automatically.
+      resources:
+        - name: "experiment"
+          experiment:
+            experiment_id: ${var.experiment_id}
+            permission: "CAN_MANAGE"
+
+        - name: "llm-endpoint"
+          description: "Foundation Model endpoint the agent calls."
+          serving_endpoint:
+            name: ${var.llm_endpoint_name}
+            permission: "CAN_QUERY"
+
+        - name: "lakebase"
+          description: "Lakebase instance for conversation memory + skills."
+          database:
+            instance_name: ${var.lakebase_instance_name}
+            permission: "CAN_CONNECT"
+
+        - name: "genie-space"
+          description: "Genie Space for the NL SQL fallback path."
+          genie_space:
+            space_id: ${var.genie_space_id}
+            permission: "CAN_RUN"
+
+        - name: "sql-warehouse"
+          description: "SQL Warehouse backing the Genie Space."
+          sql_warehouse:
+            id: ${var.warehouse_id}
+            permission: "CAN_USE"
+
+targets:
+  dev:
+    mode: development
+    default: true
+
+  prod:
+    mode: production
+    resources:
+      apps:
+        atbat_assistant:
+          name: atbat-assistant

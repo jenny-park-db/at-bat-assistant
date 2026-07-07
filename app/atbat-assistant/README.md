@@ -1,52 +1,158 @@
-# At-Bat Assistant - Streamlit App
+# At-Bat Assistant — Databricks App (MLflow AgentServer)
 
-A Streamlit chat interface for the At-Bat Assistant agent, deployed as a Databricks App.
+LangGraph agent hosted on Databricks Apps following the Databricks-recommended
+[Author an AI agent and deploy it on Databricks Apps](https://docs.databricks.com/aws/en/generative-ai/agent-framework/author-agent)
+pattern. Built on
+[`mlflow.genai.agent_server.AgentServer`](https://mlflow.org/docs/latest/genai/serving/agent-server/)
+— an async FastAPI server that auto-exposes `POST /invocations` matching the
+OpenAI Responses API shape.
 
-## Prerequisites
+This app is **API-only**. No chat UI. Callers consume `/invocations` directly.
 
-1. The agent must be deployed via notebook `03_create_agent_definition.ipynb` (cells 18-20)
-2. The serving endpoint must be in a **Ready** state
+The structure mirrors the official template at
+[`databricks/app-templates/agent-langgraph`](https://github.com/databricks/app-templates/tree/main/agent-langgraph).
 
-## Deploying as a Databricks App
+## Architecture
 
-### 1. Create the App
+```
+┌───────────────────────────────────────────────────────────────────────────┐
+│  Caller (Python SDK, curl, another service)                              │
+│                                                                          │
+│  client = DatabricksOpenAI(workspace_client=w)                           │
+│  client.responses.create(                                                │
+│      model="apps/atbat-assistant",                                       │
+│      input=[{"role": "user", "content": "..."}],                         │
+│      stream=True,                                                        │
+│  )                                                                       │
+└───────────────────────────────────┬───────────────────────────────────────┘
+                                    │ POST /invocations  (OAuth bearer)
+┌───────────────────────────────────▼───────────────────────────────────────┐
+│  Databricks App                                                          │
+│    agent_server/start_server.py                                          │
+│      AgentServer("ResponsesAgent", enable_chat_proxy=False)              │
+│         │                                                                │
+│         ├── @invoke()  ─► non-streaming /invocations                     │
+│         └── @stream()  ─► streaming /invocations (SSE)                   │
+│                                                                          │
+│    agent_server/agent.py                                                 │
+│      LangGraph state machine                                             │
+│        ├─ UC functions (parallel MCP)                                    │
+│        ├─ load_skill tool   (Lakebase)                                   │
+│        ├─ Sufficiency evaluator (LLM)                                    │
+│        ├─ Genie fallback (skill-augmented)                               │
+│        └─ PostgresSaver checkpointer (Lakebase)                          │
+└───────────────────────────────────────────────────────────────────────────┘
+```
 
-In the Databricks workspace, go to **Apps** > **Create App** and point it to this directory.
+## Structure
 
-### 2. Configure Environment Variables
+```
+app/atbat-assistant/
+├── app.yaml               # Apps runtime config (command + env)
+├── pyproject.toml         # uv-native deps + start-server entrypoint
+└── agent_server/
+    ├── __init__.py
+    ├── start_server.py    # AgentServer wiring  (enable_chat_proxy=False)
+    ├── agent.py           # LangGraph internals + @invoke()/@stream() handlers
+    └── utils.py           # session-ID extraction, OBO helper
+```
 
-The app requires the following environment variable set in the Databricks App configuration:
+The agent's `predict_stream` (kept as an MLflow `ResponsesAgent` subclass so the
+notebook-based Model Serving path still works) is bridged into the async
+`@stream()` handler via a thread + asyncio.Queue. All LangGraph internals,
+UC/MCP, Genie fallback, Lakebase pool, and skill loading are unchanged.
 
-| Variable | Required | Description |
-|---|---|---|
-| `SERVING_ENDPOINT_NAME` | **Yes** | The model serving endpoint name. Found in the endpoint URL: `https://<workspace>/serving-endpoints/<endpoint-name>/invocations` |
+## API
 
-The endpoint name follows the pattern `agents_<catalog>-<schema>-<model>`, where dots in the UC model name become hyphens. For example:
+Single endpoint, MLflow ResponsesAgent shape (matches Model Serving):
 
-- UC model: `my_catalog.at_bat_assistant.atbat_assistant`
-- Endpoint: `agents_my_catalog-at_bat_assistant-atbat_assistant`
+```http
+POST /invocations
+{
+  "input": [{"role": "user", "content": "How does Max Fried pitch to lefties?"}],
+  "stream": true,                   # optional; false (default) returns one JSON
+  "custom_inputs": {"session_id": "abc-123"},  # optional; enables Lakebase memory
+  "context": {"conversation_id": "abc-123"}    # alternative to custom_inputs
+}
+```
 
-Notebook 03's deploy cell prints the exact endpoint name after deployment.
+Streaming response (SSE) emits `ResponsesAgentStreamEvent` frames — same as
+Model Serving streaming. Non-streaming returns `{"output": [...items...], "custom_outputs": {...}}`.
 
-### 3. Set the Environment Variable
+## Calling from Python
 
-In the Databricks App settings UI:
-1. Click **Edit** on your app
-2. Under **Environment Variables**, add `SERVING_ENDPOINT_NAME` with your endpoint name
-3. Save and restart the app
+```python
+from databricks.sdk import WorkspaceClient
+from databricks_openai import DatabricksOpenAI
 
-### 4. Verify
+w = WorkspaceClient()
+client = DatabricksOpenAI(workspace_client=w)
 
-After the app starts, it should connect to the serving endpoint. If you see a 404 `ENDPOINT_NOT_FOUND` error, double-check that:
-- The `SERVING_ENDPOINT_NAME` value matches exactly (case-sensitive)
-- The serving endpoint is in a **Ready** state
-- The app has been restarted after setting the env var
+# Non-streaming
+response = client.responses.create(
+    model="apps/atbat-assistant",
+    input=[{"role": "user", "content": "What batters are similar to Kyle Schwarber?"}],
+)
+print(response)
 
-## Files
+# Streaming
+for chunk in client.responses.create(
+    model="apps/atbat-assistant",
+    input=[{"role": "user", "content": "..."}],
+    stream=True,
+):
+    print(chunk)
+```
 
-| File | Description |
-|---|---|
-| `app.py` | Streamlit application code |
-| `app.yaml` | Databricks App configuration (start command) |
-| `requirements.txt` | Python dependencies |
-| `run.sh` | Local run script |
+## Calling from curl
+
+```bash
+# Mint a Databricks OAuth bearer token
+TOKEN=$(databricks auth token --host https://<workspace> --profile DEFAULT | jq -r .access_token)
+
+# Streaming
+curl -X POST https://<app-url>/invocations \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"input":[{"role":"user","content":"hi"}],"stream":true}'
+```
+
+## Local development
+
+```bash
+cd app/atbat-assistant
+uv sync
+export DATABRICKS_CONFIG_PROFILE=DEFAULT
+export ATBAT_ASSISTANT_CONFIG_JSON="$(cat ../../config/atbat_assistant.json)"
+
+# Start the agent server (uvicorn on :8000)
+uv run start-server
+```
+
+Verify:
+
+```bash
+curl -X POST http://localhost:8000/invocations \
+  -H "Content-Type: application/json" \
+  -d '{"input":[{"role":"user","content":"hi"}]}'
+```
+
+`uv run start-server --reload` hot-reloads on file changes.
+
+## Deploy via DAB
+
+From the repo root:
+
+```bash
+databricks bundle validate -t dev
+databricks bundle deploy -t dev \
+  --var "lakebase_instance_name=<your-lakebase>" \
+  --var "genie_space_id=<your-space-id>" \
+  --var "warehouse_id=<your-warehouse>" \
+  --var "experiment_id=<your-experiment-id>" \
+  --var "atbat_assistant_config_json=$(cat ../../config/atbat_assistant.json)"
+databricks bundle run atbat_assistant -t dev
+```
+
+`bundle deploy` uploads code + configures resource grants. `bundle run` starts
+or restarts the app.
