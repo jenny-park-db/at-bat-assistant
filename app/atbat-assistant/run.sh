@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Always run from the script's directory
+# Local dev runner for the At-Bat Assistant API-only app.
+# Mirrors the Databricks Apps entrypoint: `uvicorn main:app`.
+#
+# Requirements for a real run against Databricks:
+#   - A configured Databricks CLI profile / OAuth (the agent uses WorkspaceClient).
+#   - Agent config available as either:
+#       * config/atbat_assistant.json  (produced by notebook 00_setup.ipynb), or
+#       * the ATBAT_ASSISTANT_CONFIG_JSON env var.
+#   - Set DISABLE_LAKEBASE=true to run without Lakebase memory while testing.
+
 cd "$(dirname "$0")"
 
 PYTHON_BIN=${PYTHON_BIN:-python3}
 VENV_DIR=${VENV_DIR:-.venv}
+PORT=${PORT:-8000}
 
 echo "[setup] Using Python: $PYTHON_BIN"
 
@@ -23,14 +33,5 @@ python -m pip install --upgrade pip setuptools wheel
 echo "[setup] Installing requirements"
 pip install -r requirements.txt
 
-MODE=${1:-streamlit}
-
-if [[ "$MODE" == "python" ]]; then
-  echo "[run] Running with plain Python (note: Streamlit apps should typically use 'streamlit run')"
-  python app.py
-else
-  echo "[run] Starting Streamlit app"
-  streamlit run app.py --server.headless true
-fi
-
-
+echo "[run] Starting uvicorn on 0.0.0.0:$PORT"
+exec uvicorn main:app --host 0.0.0.0 --port "$PORT"

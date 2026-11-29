@@ -1,10 +1,91 @@
-command: [
-  "streamlit",
-  "run",
-  "app.py"
-]
+# Databricks App configuration — At-Bat Assistant (API-only, agent in-process).
+#
+# The agent runs INSIDE this App process. The App's service principal therefore
+# needs scoped credentials to every backing resource the agent uses: the LLM
+# serving endpoint, the ~12 UC functions, both vector search indexes, the Genie
+# space + its SQL warehouse, the Lakebase database (conversation memory), and the
+# secret scope holding the agent's OAuth M2M credentials.
+#
+# Resources are attached to the App in the Databricks Apps UI (Configure ->
+# "+ Add resource") or via a Databricks Asset Bundle. The `valueFrom:` entries
+# below reference those resources by key; create each resource with the matching
+# key. See README.md ("Resources") for the full list and required permissions.
+#
+# AUTH: This App authenticates to Databricks as its OWN built-in service
+# principal via the SDK's default auth (the platform injects the SP's OAuth
+# credentials). Grant THAT app SP all the resources below. The agent does NOT
+# require a separate secret-scope service principal. (If you do want a dedicated
+# SP, surface its OAuth creds as ATBAT_OAUTH_CLIENT_ID / ATBAT_OAUTH_CLIENT_SECRET
+# env vars from a Secret resource and the agent will use them instead — see
+# README "Authentication".)
+
+command:
+  - "uvicorn"
+  - "main:app"
+  - "--host"
+  - "0.0.0.0"
+  - "--port"
+  - "$PORT"
+
 env:
-  - name: SERVING_ENDPOINT_NAME
-    value: <your-serving-endpoint-name>
-  - name: MLFLOW_EXPERIMENT_NAME
-    value: <your-mlflow-experiment-path>
+  # ---------------------------------------------------------------------------
+  # Agent configuration blob.
+  #
+  # The in-process agent (agent.py) loads its config from `config/atbat_assistant.json`
+  # if present, otherwise from this ATBAT_ASSISTANT_CONFIG_JSON env var. Paste the
+  # JSON produced by notebook 00_setup.ipynb (config/atbat_assistant.json) here, or
+  # ship that file alongside the app. The placeholder below MUST be replaced.
+  # ---------------------------------------------------------------------------
+  - name: ATBAT_ASSISTANT_CONFIG_JSON
+    value: '<PASTE-CONTENTS-OF-config/atbat_assistant.json-HERE>'  # TODO: fill in
+
+  # MLflow tracing target (agent.py also defaults this to "databricks").
+  - name: MLFLOW_TRACKING_URI
+    value: "databricks"
+
+  # ---------------------------------------------------------------------------
+  # Backing resources (attach in the Apps UI / bundle, then keep these keys).
+  # The agent reads endpoint / warehouse / space / index NAMES from the config
+  # blob above; these resource grants give the App's service principal the
+  # PERMISSIONS to actually call them.
+  # ---------------------------------------------------------------------------
+
+  # LLM serving endpoint the agent calls (databricks-claude-sonnet-4-5 by default).
+  # Resource type: Model serving endpoint. Permission: Can query.
+  - name: SERVING_ENDPOINT
+    valueFrom: serving-endpoint  # TODO: add resource with this key
+
+  # SQL warehouse Genie uses to execute generated queries.
+  # Resource type: SQL warehouse. Permission: Can use.
+  - name: DATABRICKS_WAREHOUSE_ID
+    valueFrom: sql-warehouse  # TODO: add resource with this key
+
+  # Genie space (UC-fallback natural-language analytics).
+  # Resource type: Genie space. Permission: Can run.
+  - name: GENIE_SPACE
+    valueFrom: genie-space  # TODO: add resource with this key
+
+  # Lakebase database — LangGraph conversation memory / checkpointing.
+  # Resource type: Lakebase database. Permission: Can connect and create.
+  - name: DATABASE
+    valueFrom: database  # TODO: add resource with this key
+
+  # Vector search indexes (batter + pitcher embeddings).
+  # Resource type: Vector search index. Permission: Can select.
+  - name: BATTER_VECTOR_INDEX
+    valueFrom: batter-vector-search-index  # TODO: add resource with this key
+  - name: PITCHER_VECTOR_INDEX
+    valueFrom: pitcher-vector-search-index  # TODO: add resource with this key
+
+  # NOTE: No OAuth client-id/secret resources are declared here. The agent
+  # authenticates as the App's built-in service principal (default SDK auth) to
+  # mint Lakebase credentials and call UC functions via MCP. Grant that app SP
+  # the resources above + the UC EXECUTE/SELECT grants below. Only if you choose
+  # a dedicated SP should you add a Secret resource exposing
+  # ATBAT_OAUTH_CLIENT_ID / ATBAT_OAUTH_CLIENT_SECRET (see README).
+
+  # The ~12 UC functions the agent calls (via MCP) are NOT individually mappable
+  # to app.yaml env vars. Grant the App's service principal EXECUTE on the
+  # functions in `<catalog>.<schema>` (default users.at_bat_assistant), and USE
+  # CATALOG / USE SCHEMA on their parents, plus SELECT on the Genie tables. See
+  # README.md ("Resources") for the exact grant list.
